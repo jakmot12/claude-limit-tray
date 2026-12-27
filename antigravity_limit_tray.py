@@ -1,9 +1,9 @@
 """Antigravity Limit Tray - the same taskbar widget, for Google Antigravity.
 
-Reads the Antigravity sign-in token (read-only) from Windows Credential Manager and asks Google's
-Cloud Code server - the same one Antigravity itself uses - for the remaining quota per model pool.
-The token lives only ~1 hour and only Antigravity refreshes it, so between uses the widget shows
-the last known values (saved to disk) - once a pool's reset time passes it shows 100% again.
+Queries the official `agy usage --json` CLI for the remaining quota per model pool (which also keeps
+the sign-in token fresh and returns all pools), falling back to a read-only Windows Credential Manager
+lookup + Google Cloud Code API when `agy` is unavailable. Between live fetches the widget shows the
+last known values (saved to disk) - once a pool's reset time passes it shows 100% again.
 
 Data-source logic originally drafted by the Antigravity agent (agy).
 """
@@ -11,6 +11,8 @@ import base64
 import ctypes
 import json
 import os
+import shutil
+import subprocess
 import sys
 from ctypes import wintypes
 from datetime import datetime, timezone
@@ -107,9 +109,11 @@ def read_token():
 def _used(obj):
     """remainingFraction (0..1) -> used % (proto3 JSON omits 0.0, so resetTime alone means 0% left)."""
     rf = obj.get("remainingFraction")
-    if isinstance(rf, (int, float)):
+    if rf is None:
+        rf = obj.get("remaining_fraction")
+    if isinstance(rf, (int, float)) and not isinstance(rf, bool):
         return max(0, min(100, round(100 - rf * 100)))
-    return 100 if obj.get("resetTime") else None
+    return 100 if (obj.get("resetTime") or obj.get("reset_time")) else None
 
 
 def parse(models, summary):
@@ -131,14 +135,78 @@ def parse(models, summary):
             out[key] = {"utilization": used, "resets_at": rt}
     for grp in (summary or {}).get("groups") or []:
         for b in (grp.get("buckets") or []) if isinstance(grp, dict) else []:
-            used = _used(b) if isinstance(b, dict) else None
-            if b.get("bucketId") in LIMITS and used is not None:
-                out[b["bucketId"]] = {"utilization": used, "resets_at": b.get("resetTime")}
+            if not isinstance(b, dict):
+                continue
+            bid = b.get("bucketId")
+            used = _used(b)
+            if bid in LIMITS and bid != "lowest" and used is not None:
+                out[bid] = {"utilization": used, "resets_at": b.get("resetTime")}
     return out
 
 
+def _find_agy():
+    path = shutil.which("agy")
+    if path:
+        return path
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        p = Path(local) / "agy" / "bin" / "agy.exe"
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def parse_agy(payload):
+    """Parse `agy usage --json` output into {key: {"utilization", "resets_at"}}."""
+    if not isinstance(payload, dict):
+        return {}
+    cmd = payload.get("command")
+    data = cmd.get("data") if isinstance(cmd, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    out = {}
+    for grp in groups or []:
+        for b in (grp.get("buckets") or []) if isinstance(grp, dict) else []:
+            if not isinstance(b, dict):
+                continue
+            bid = b.get("id")
+            used = _used(b)
+            if bid in LIMITS and bid != "lowest" and used is not None:
+                out[bid] = {"utilization": used, "resets_at": b.get("reset_time")}
+    return out
+
+
+def fetch_via_agy():
+    """(pools, error) via `agy usage --json` (refreshes token automatically and returns all pools)."""
+    agy = _find_agy()
+    if not agy:
+        return None, None
+    try:
+        proc = subprocess.run(
+            [agy, "usage", "--json"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20, creationflags=clt.NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "agy timed out"
+    except OSError:
+        return None, None
+    if proc.returncode != 0:
+        return None, f"agy error ({proc.returncode})"
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError:
+        return None, "Invalid agy response"
+    if isinstance(payload, dict) and payload.get("status") not in (None, "SUCCESS"):
+        return None, f"agy status: {payload.get('status')}"
+    pools = parse_agy(payload)
+    return (pools, None) if pools else (None, "No usage data from agy")
+
+
 def fetch_live():
-    """(pools, error). Skips the network entirely when the token is already expired."""
+    """(pools, error). Prefers `agy usage --json`, falling back to Credential Manager + direct HTTP."""
+    pools, agy_err = fetch_via_agy()
+    if pools:
+        return pools, None
     token, expired = read_token()
     if not token:
         return None, "Not signed in to Antigravity"
@@ -153,12 +221,16 @@ def fetch_live():
             if rm.status_code == 429:
                 return None, "Too many requests"
             rs = s.post(f"{API}:retrieveUserQuotaSummary", json={}, timeout=10, headers=h)
+            if not rm.ok and rs.status_code in (401, 403):
+                return None, "Open Antigravity to refresh"
+            if not rm.ok and rs.status_code == 429:
+                return None, "Too many requests"
             pools = parse(rm.json() if rm.ok else None, rs.json() if rs.ok else None)
     except requests.RequestException:
         return None, "No connection"
     except ValueError:
         return None, "Invalid server response"
-    return (pools, None) if pools else (None, f"Server error {rm.status_code}")
+    return (pools, None) if pools else (None, agy_err or f"Server error {rm.status_code}")
 
 
 def fetch_antigravity():
